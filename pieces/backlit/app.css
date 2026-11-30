@@ -133,6 +133,23 @@ kbd { font-family: var(--font-mono); font-size: 11px; padding: 1px 6px; border-r
 .r-tag.lines { color: #c9f5d9; background: rgba(75,224,138,.12); }
 .r-dur { font-family: var(--font-mono); font-size: 12px; color: var(--dim); width: 38px; text-align: right; }
 .results .empty { color: var(--mute); font-size: 14px; padding: 12px 8px; }
+/* the queue: play-next and add buttons beside each result, the up-next sheet, the count on the dock button */
+.results li { display: flex; align-items: center; gap: 2px; }
+.results li > button:first-child { flex: 1; min-width: 0; }
+.results li > button.r-q { width: 34px; height: 34px; flex: none; padding: 0; justify-content: center; color: var(--dim); border-radius: 10px; }
+.results li > button.r-q:hover, .results li > button.r-q:focus-visible { color: #fff; background: rgba(255,255,255,.1); }
+.q-hint { margin: 10px 0 0; display: flex; align-items: center; flex-wrap: wrap; gap: 4px; }
+.q-hint svg, .sheet .pad svg { width: 14px; height: 14px; vertical-align: -2px; }
+.q-btn { position: relative; }
+.q-btn em { position: absolute; top: 2px; right: 1px; min-width: 15px; height: 15px; padding: 0 4px; border-radius: 999px; background: var(--c0, #ff3fae); color: var(--on-c0, #fff); font: 600 10px/15px var(--font-mono); font-style: normal; text-align: center; }
+.queue { list-style: none; margin: 0; padding: 0 8px 8px; overflow-y: auto; flex: 1; }
+.queue li { display: flex; align-items: center; gap: 2px; }
+.queue .q-song { flex: 1; min-width: 0; display: flex; align-items: center; gap: 10px; padding: 7px 8px; border: 0; border-radius: 10px; background: transparent; text-align: left; cursor: pointer; color: inherit; }
+.queue .q-song:hover { background: rgba(255,255,255,.07); }
+.queue img, .queue .art-blank { width: 36px; height: 36px; border-radius: 7px; object-fit: cover; flex: none; }
+.queue .icon { width: 28px; height: 28px; }
+.queue .icon:disabled { opacity: .25; cursor: default; background: transparent; }
+.q-foot { padding: 10px 16px 14px; border-top: 1px solid var(--line); }
 .recents { margin-top: 6px; }
 .or { display: flex; align-items: center; gap: 12px; margin: 18px 0 12px; color: var(--dim); font-size: 12px; }
 .or::before, .or::after { content: ""; flex: 1; height: 1px; background: var(--line); }

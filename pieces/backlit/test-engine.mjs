@@ -3,3 +3,4 @@
 import "./test/lrc.test.ts";
 import "./test/palette.test.ts";
 import "./test/ytsearch.test.ts";
+import "./test/queue.test.ts";
