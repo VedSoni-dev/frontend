@@ -38,6 +38,10 @@ up (left or centre) are in the same panel; everything is remembered in this brow
 4. **Follow Spotify or Apple Music** with one command on a Mac or Windows PC (`/backlit/link/mac.sh`, `windows.ps1`):
    a helper that answers only this browser on localhost with the song and position.
 
+**Up next:** in the picker, ⏭ plays a song next and + adds it to the end of the queue; each queued song starts when
+the one before it ends (YouTube, a file, or the tap-along clock, which then waits for Start). The queue button in the
+dock (Q) reorders, removes or plays one now; N skips to the next. The queue is kept in this browser (`lib/queue.ts`).
+
 Lyrics come from [LRCLIB](https://lrclib.net) (word timing when it has it, estimated from line timing when it doesn't),
 covers from Apple's iTunes Search, straight from the browser.
 

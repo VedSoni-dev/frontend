@@ -9,10 +9,11 @@ import { Meter, colorsFromArt, findSongs, fmtDur, lyricsFor, matchSong, readTags
 import { Follow, type NowPlaying } from "./Follow";
 import { findVideos, loadYT, YT_STATE, type YTPlayer } from "./lib/youtube";
 import { splitVideoTitle, videoIdFrom, type Video } from "./lib/ytsearch";
+import { enqueue, move, playNext, queueLength, removeAt, revive, shift, type QueueItem } from "./lib/queue";
 
 type Mode = "none" | "file" | "manual" | "follow" | "video";
 type LyrState = "idle" | "loading" | "words" | "lines" | "estimated" | "none";
-type Panel = "pick" | "settings" | "lines" | "styles" | null;
+type Panel = "pick" | "settings" | "lines" | "styles" | "queue" | null;
 type Prefs = { size: number; power: number; palette: string; style: StyleId | "off"; align: "left" | "center"; hideIdle: boolean; source: "here" | "elsewhere"; text: number; mix: boolean; backdrop: "auto" | "dark" | "haze" };
 type Vid = { list: Video[]; i: number; state: "finding" | "loading" | "ok" | "press" | "failed" };
 
@@ -75,6 +76,7 @@ export default function Backlit() {
   const [full, setFull] = useState(false);
   const [vid, setVid] = useState<Vid>({ list: [], i: 0, state: "finding" }); // the song's YouTube uploads, best first
   const [pasted, setPasted] = useState<string | null>(null); // a YouTube link typed into the search box
+  const [queue, setQueue] = useState<QueueItem[]>([]); // up next, in order; plays when the current song ends
 
   const rootRef = useRef<HTMLDivElement>(null);
   const pipRootRef = useRef<HTMLDivElement | null>(null);
@@ -109,13 +111,16 @@ export default function Backlit() {
   const ytEvents = useRef<{ state(s: number): void; error(code: number): void }>({ state() {}, error() {} });
   const vidRef = useRef(vid); vidRef.current = vid;
   const identify = useRef(false); // a pasted link: work the song out from the video's title once it plays
+  const queueRef = useRef(queue); queueRef.current = queue;
+  const advanceRef = useRef<() => boolean>(() => false); // play the next queued song; false when the queue is empty
 
   // ---------- saved preferences and recent songs (this browser only) ----------
   useEffect(() => {
     const p = ls.get("backlit:prefs", DEFAULTS);
     if (p.style !== "off" && !isStyle(p.style)) p.style = OLD_STYLES[p.style as string] ?? DEFAULTS.style;
-    setPrefs(p); setRecents(ls.list<Song>("backlit:recent"));
+    setPrefs(p); setRecents(ls.list<Song>("backlit:recent")); setQueue(revive(ls.list("backlit:queue")));
   }, []);
+  const saveQueue = (f: (q: QueueItem[]) => QueueItem[]) => setQueue((q) => { const n = f(q); ls.set("backlit:queue", n); return n; });
   const setPref = <K extends keyof Prefs>(k: K, v: Prefs[K]) => setPrefs((p) => { const n = { ...p, [k]: v }; ls.set("backlit:prefs", n); return n; });
   const remember = (s: Song) => setRecents((r) => { const n = [s, ...r.filter((x) => x.id !== s.id)].slice(0, 8); ls.set("backlit:recent", n); return n; });
 
@@ -188,7 +193,7 @@ export default function Backlit() {
       const d = durRef.current;
       if (barRef.current) barRef.current.style.transform = `scaleX(${d ? Math.min(1, t / d) : 0})`;
       if (timeRef.current) timeRef.current.textContent = d ? `${fmtDur(Math.min(t, d)) || "0:00"} / ${fmtDur(d)}` : fmtDur(t) || "0:00";
-      if (m === "manual" && d && t > d + 2 && clock.current.anchor != null) { clock.current = { base: d, anchor: null }; setPlaying(false); }
+      if (m === "manual" && d && t > d + 2 && clock.current.anchor != null) { clock.current = { base: d, anchor: null }; setPlaying(false); advanceRef.current(); }
       const idle = prefsRef.current.hideIdle && playingRef.current && !panelRef.current && now - lastMove.current > 3200;
       rootRef.current?.classList.toggle("idle", idle);
       raf = requestAnimationFrame(tick);
@@ -343,7 +348,7 @@ export default function Backlit() {
         const d = p?.getDuration() ?? 0;
         if (d && !durRef.current) setTrack((t) => (t ? { ...t, duration: d } : t));
         if (identify.current) { identify.current = false; void identifyVideo(); }
-      } else if (st === YT_STATE.PAUSED || st === YT_STATE.ENDED) setPlaying(false);
+      } else if (st === YT_STATE.PAUSED || st === YT_STATE.ENDED) { setPlaying(false); if (st === YT_STATE.ENDED) advanceRef.current(); }
     },
     error() {
       // this upload won't play on other sites (or is gone): try the next one, then fall back to tap-along
@@ -431,9 +436,10 @@ export default function Backlit() {
     const a = audioRef.current; if (!a) return;
     const on = () => { if (modeRef.current === "file") { setPlaying(true); setReady(false); } };
     const off = () => { if (modeRef.current === "file") setPlaying(false); };
+    const ended = () => { if (modeRef.current === "file") { setPlaying(false); advanceRef.current(); } };
     const meta = () => { if (modeRef.current === "file" && a.duration && Number.isFinite(a.duration)) setTrack((t) => (t && !t.duration ? { ...t, duration: a.duration } : t)); };
-    a.addEventListener("play", on); a.addEventListener("pause", off); a.addEventListener("ended", off); a.addEventListener("loadedmetadata", meta);
-    return () => { a.removeEventListener("play", on); a.removeEventListener("pause", off); a.removeEventListener("ended", off); a.removeEventListener("loadedmetadata", meta); };
+    a.addEventListener("play", on); a.addEventListener("pause", off); a.addEventListener("ended", ended); a.addEventListener("loadedmetadata", meta);
+    return () => { a.removeEventListener("play", on); a.removeEventListener("pause", off); a.removeEventListener("ended", ended); a.removeEventListener("loadedmetadata", meta); };
   }, []);
 
   // ---------- source 3: follow Spotify / Apple Music on this computer through the helper ----------
@@ -520,13 +526,15 @@ export default function Backlit() {
       else if (e.key === "Escape") setPanel((p) => (p && modeRef.current !== "none" ? null : p));
       else if (e.key === "l" || e.key === "L") setPanel((p) => (p === "lines" ? null : "lines"));
       else if (e.key === "s" || e.key === "S") stepStyle(e.shiftKey ? -1 : 1);
+      else if (e.key === "n" || e.key === "N") { if (!advanceRef.current() && modeRef.current !== "none") say("Nothing queued. Add songs from Change song."); }
+      else if (e.key === "q" || e.key === "Q") { if (modeRef.current !== "none") setPanel((p) => (p === "queue" ? null : "queue")); }
       else if (/^[0-9]$/.test(e.key) && modeRef.current !== "none") { const k = (Number(e.key) + 9) % 10; pickStyle(STYLES[k].id); }
       lastMove.current = performance.now();
     };
     const move = () => { lastMove.current = performance.now(); };
     window.addEventListener("keydown", key); window.addEventListener("pointermove", move); window.addEventListener("pointerdown", move);
     return () => { window.removeEventListener("keydown", key); window.removeEventListener("pointermove", move); window.removeEventListener("pointerdown", move); };
-  }, [nudge, toggle, toggleFull, stepStyle, pickStyle]);
+  }, [nudge, toggle, toggleFull, stepStyle, pickStyle, say]);
 
   const onDrop = (e: DragEvent) => { e.preventDefault(); setDragging(false); const f = [...e.dataTransfer.files]; if (f.length) void playFiles(f); };
 
@@ -534,6 +542,30 @@ export default function Backlit() {
   const tapAlong = mode === "manual";
   const hasSong = mode !== "none";
   const pick = (s: Song) => void (prefs.source === "elsewhere" ? chooseSong(s) : playHere(s));
+
+  // ---------- the queue: up next, played in order as each song ends ----------
+  advanceRef.current = () => {
+    const [s, rest] = shift(queueRef.current);
+    if (!s) return false;
+    queueRef.current = rest; saveQueue(() => rest);
+    pick(s);
+    return true;
+  };
+  const addToQueue = (s: Song, next = false) => {
+    if (!hasSong) { pick(s); return; } // nothing playing yet: start with this one
+    saveQueue((q) => (next ? playNext(q, s) : enqueue(q, s)));
+    say(next ? `${s.title} plays next` : `${s.title} added to the queue (${queueRef.current.length + 1})`);
+  };
+  const playFromQueue = (key: string) => {
+    const it = queueRef.current.find((x) => x.key === key); if (!it) return;
+    saveQueue((q) => removeAt(q, key)); pick(it.song);
+  };
+  const queueBtns = (s: Song) => (
+    <>
+      <button className="r-q" onClick={() => addToQueue(s, true)} title={hasSong ? "Play next" : "Play"} aria-label={`Play ${s.title} next`}><IconNext /></button>
+      <button className="r-q" onClick={() => addToQueue(s)} title={hasSong ? "Add to the queue" : "Play"} aria-label={`Add ${s.title} to the queue`}><IconPlus /></button>
+    </>
+  );
   // Mix: a different style every eight lines, in an order of its own for each song
   const mixOrder = useMemo(() => { const r = hashStr(track?.title ?? "backlit"); return [...STYLES].sort((a, b) => (hashStr(a.id + r) % 997) - (hashStr(b.id + r) % 997)).map((x) => x.id); }, [track?.title]);
   const style: StyleId | "off" = prefs.style === "off" ? "off" : prefs.mix ? mixOrder[Math.floor(Math.max(0, idx) / 8) % mixOrder.length] : prefs.style;
@@ -588,6 +620,7 @@ export default function Backlit() {
           <div className="dock-mid">
             <div className="row tight">
               {(mode === "file" || tapAlong || mode === "video") && <button className="icon big" onClick={toggle} aria-label={playing ? "Pause" : "Play"} title={playing ? "Pause (space)" : "Play (space)"}>{playing ? <IconPause /> : <IconPlay />}</button>}
+              {queue.length > 0 && mode !== "follow" && <button className="icon" onClick={() => advanceRef.current()} aria-label="Next song" title={`Next: ${queue[0].song.title} (N)`}><IconSkip /></button>}
               {mode === "follow" && <span className="pill live">{playing ? "Following your player" : "Paused in your player"}</span>}
               <span ref={timeRef} className="time">0:00</span>
               <span className="lyr-note">{lyrNote}{offset ? ` · ${offset > 0 ? "+" : ""}${offset.toFixed(1)} s` : ""}</span>
@@ -604,6 +637,7 @@ export default function Backlit() {
               <button className="icon" onClick={() => nudge(0.5)} aria-label="Lyrics sooner">+</button>
             </div>
             <button className={`btn small style-btn${panel === "styles" ? " on" : ""}`} onClick={() => setPanel(panel === "styles" ? null : "styles")} title="Lyric styles (S, or 1–0)"><i />{prefs.mix ? "Mix" : styleInfo?.name ?? "Off"}</button>
+            <button className={`icon q-btn${panel === "queue" ? " on" : ""}`} onClick={() => setPanel(panel === "queue" ? null : "queue")} title="Up next (Q)" aria-label={`Up next, ${queue.length} queued`}><IconQueue />{queue.length > 0 && <em>{queue.length}</em>}</button>
             <button className={`icon${panel === "lines" ? " on" : ""}`} onClick={() => setPanel(panel === "lines" ? null : "lines")} title="All lines (L): tap one to jump there" aria-label="All lines"><IconLines /></button>
             {mode !== "file" && <button className={`icon${micOn ? " on" : ""}`} onClick={toggleMic} title="Let the light hear the music (microphone)" aria-label="Listen with the microphone"><IconMic /></button>}
             <button className={`icon${pip ? " on" : ""}`} onClick={popOut} title="Float the lyrics over your other apps" aria-label="Floating lyrics"><IconFloat /></button>
@@ -636,6 +670,7 @@ export default function Backlit() {
               {searching && <span className="spin" aria-hidden="true" />}
             </div>
             {searchErr && <p className="err">{searchErr}</p>}
+            {hasSong && (results || recents.length > 0) && <p className="tiny q-hint">Click a song to play it now, <IconNext /> to play it next, <IconPlus /> to add it to the queue{queue.length ? ` (${queue.length} queued)` : ""}.</p>}
             {pasted && (
               <ul className="results">
                 <li><button onClick={() => void playLink(pasted)}><img src={`https://i.ytimg.com/vi/${pasted}/mqdefault.jpg`} alt="" className="wide" /><span className="r-words"><b>Play this YouTube video</b><span>The lyrics are looked up from its title</span></span><span className="r-tag words">YouTube</span></button></li>
@@ -652,6 +687,7 @@ export default function Backlit() {
                       <span className={`r-tag ${s.kind}`}>{{ words: "word by word", lines: "synced", plain: "words only", none: "no lyrics" }[s.kind]}</span>
                       <span className="r-dur">{fmtDur(s.duration)}</span>
                     </button>
+                    {queueBtns(s)}
                   </li>
                 ))}
               </ul>
@@ -661,7 +697,7 @@ export default function Backlit() {
                 <p className="label">Played here before</p>
                 <ul className="results">
                   {recents.map((s) => (
-                    <li key={s.id}><button onClick={() => pick(s)}>{s.art ? <img src={s.art.replace("600x600", "120x120")} alt="" /> : <span className="art-blank" />}<span className="r-words"><b>{s.title}</b><span>{s.artist}</span></span><span className="r-dur">{fmtDur(s.duration)}</span></button></li>
+                    <li key={s.id}><button onClick={() => pick(s)}>{s.art ? <img src={s.art.replace("600x600", "120x120")} alt="" /> : <span className="art-blank" />}<span className="r-words"><b>{s.title}</b><span>{s.artist}</span></span><span className="r-dur">{fmtDur(s.duration)}</span></button>{queueBtns(s)}</li>
                   ))}
                 </ul>
               </div>
@@ -697,6 +733,31 @@ export default function Backlit() {
               ) : null)}
             </ol>
           )}
+        </aside>
+      )}
+
+      {/* ---------- up next ---------- */}
+      {panel === "queue" && (
+        <aside className="sheet" aria-label="Up next">
+          <header><b>Up next{queue.length ? <span className="muted"> · {queue.length} {queue.length === 1 ? "song" : "songs"}{queueLength(queue) ? `, ${fmtDur(queueLength(queue))}` : ""}</span> : null}</b>
+            <span className="row tight">{queue.length > 0 && <button className="link small" onClick={() => saveQueue(() => [])}>Clear</button>}<button className="icon" onClick={() => setPanel(null)} aria-label="Close"><IconX /></button></span>
+          </header>
+          {queue.length === 0 ? <p className="muted pad">Nothing queued. Open <b>Change song</b>, search, and press <IconPlus /> on a song to add it. Each one plays when the last ends.</p> : (
+            <ol className="queue">
+              {queue.map((x, i) => (
+                <li key={x.key}>
+                  <button className="q-song" onClick={() => playFromQueue(x.key)} title="Play now">
+                    {x.song.art ? <img src={x.song.art.replace("600x600", "120x120")} alt="" /> : <span className="art-blank" />}
+                    <span className="r-words"><b>{x.song.title}</b><span>{x.song.artist}{x.song.duration ? ` · ${fmtDur(x.song.duration)}` : ""}</span></span>
+                  </button>
+                  <button className="icon" disabled={i === 0} onClick={() => saveQueue((q) => move(q, x.key, -1))} aria-label={`Move ${x.song.title} up`} title="Move up"><IconUp /></button>
+                  <button className="icon" disabled={i === queue.length - 1} onClick={() => saveQueue((q) => move(q, x.key, 1))} aria-label={`Move ${x.song.title} down`} title="Move down"><IconDown /></button>
+                  <button className="icon" onClick={() => saveQueue((q) => removeAt(q, x.key))} aria-label={`Remove ${x.song.title}`} title="Remove"><IconX /></button>
+                </li>
+              ))}
+            </ol>
+          )}
+          <div className="q-foot"><button className="btn small" onClick={() => setPanel("pick")}>Add songs</button></div>
         </aside>
       )}
 
@@ -774,6 +835,12 @@ function IconFull() { return <svg {...sv}><path d="M3.5 7.5v-4h4M16.5 7.5v-4h-4M
 function IconDial() { return <svg {...sv}><path d="M4 6h6M14 6h2M4 14h2M10 14h6" /><circle cx="12" cy="6" r="2" /><circle cx="8" cy="14" r="2" /></svg>; }
 function IconX() { return <svg {...sv}><path d="m5 5 10 10M15 5 5 15" /></svg>; }
 function IconSearch() { return <svg {...sv}><circle cx="9" cy="9" r="5.5" /><path d="m13.2 13.2 3.3 3.3" /></svg>; }
+function IconPlus() { return <svg {...sv}><path d="M10 4.5v11M4.5 10h11" /></svg>; }
+function IconNext() { return <svg {...sv}><path d="M4 5.5h8M4 10h8M4 14.5h5" /><path d="m13 12 3.5 2.5L13 17" /></svg>; }
+function IconSkip() { return <svg {...sv} fill="currentColor" stroke="none"><path d="M4 5v10c0 .5.6.8 1 .5l7.3-5a.6.6 0 0 0 0-1L5 4.5c-.4-.3-1 0-1 .5Z" /><rect x="13.6" y="4.5" width="2.4" height="11" rx=".8" /></svg>; }
+function IconQueue() { return <svg {...sv}><path d="M3.5 5.5h9M3.5 10h9M3.5 14.5h5" /><circle cx="14.5" cy="14" r="2" /><path d="M16.5 14V7.5l1.5.6" /></svg>; }
+function IconUp() { return <svg {...sv}><path d="m5.5 12.5 4.5-4.5 4.5 4.5" /></svg>; }
+function IconDown() { return <svg {...sv}><path d="m5.5 7.5 4.5 4.5 4.5-4.5" /></svg>; }
 function IconFile() { return <svg {...sv} width={26} height={26}><path d="M8 15.5V4.8l8-1.8v10.6" /><circle cx="6" cy="15.5" r="2" /><circle cx="14" cy="13.6" r="2" /></svg>; }
 export function LogoMark() { return <svg width="18" height="18" viewBox="0 0 20 20" aria-hidden="true"><rect x="2.5" y="2.5" width="15" height="15" rx="4" fill="none" stroke="url(#lm)" strokeWidth="2.4" /><defs><linearGradient id="lm" x1="0" y1="0" x2="1" y2="1"><stop offset="0" stopColor="#ff3fae" /><stop offset=".55" stopColor="#9a4dff" /><stop offset="1" stopColor="#ff8a3d" /></linearGradient></defs></svg>; }
 
